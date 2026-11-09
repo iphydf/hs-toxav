@@ -31,7 +31,7 @@ depth = 3
 window :: Int
 window = 16
 
--- | Late and repeated frames are dropped.
+-- | Insert a frame. Late and repeated frames are dropped.
 insert :: Word16 -> a -> JitterBuffer a -> JitterBuffer a
 insert sequ frame buffer = case bufferNext buffer of
   Nothing -> JitterBuffer (Just sequ) (Map.singleton sequ frame)
@@ -42,8 +42,8 @@ insert sequ frame buffer = case bufferNext buffer of
     where
       distance = ahead next sequ
 
--- | Frames ready to play, in order with their numbers, 'Nothing' for one that
--- was lost.
+-- | Drain the frames ready to play, in order with their numbers, 'Nothing' for
+-- one that was lost.
 drain :: JitterBuffer a -> ([(Word16, Maybe a)], JitterBuffer a)
 drain buffer = case bufferNext buffer of
   Nothing -> ([], buffer)

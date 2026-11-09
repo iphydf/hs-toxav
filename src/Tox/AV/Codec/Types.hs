@@ -25,7 +25,7 @@ import           Foreign.Ptr          (FunPtr, Ptr, nullPtr)
 
 import           Tox.AV.RTP           (Codec (..))
 
--- | Interleaved 16-bit samples.
+-- | Interleaved samples.
 type Pcm = V.Vector Int16
 
 data AudioFrame = AudioFrame
@@ -47,7 +47,7 @@ data Picture = Picture
 chromaSize :: Int -> Int
 chromaSize n = (n + 1) `div` 2
 
--- | Whether its planes hold as much as its size says.
+-- | Check if the planes hold as much as the size of the picture says.
 complete :: Picture -> Bool
 complete (Picture w h y u v) =
   w > 0 && h > 0 && BS.length y >= w * h && all ((>= chromaSize w * chromaSize h) . BS.length) [u, v]
@@ -65,14 +65,14 @@ keyFrameInterval codec = case codec of
   VP8 -> 40
   _   -> 180
 
--- | Whether a frame decodes without the ones before it.
+-- | Check if a frame decodes without the ones before it.
 keyFrame :: Codec -> ByteString -> Bool
 keyFrame codec frame = case codec of
   VP8  -> maybe False (not . (`testBit` 0) . fst) (BS.uncons frame)
   H264 -> any ((== 5) . (.&. 0x1f)) (nalHeaders frame)
   H265 -> any (inRange (16, 23) . (.&. 0x3f) . (`shiftR` 1)) (nalHeaders frame)
 
--- | The first byte of each NAL unit in an Annex B stream.
+-- | Get the first byte of each NAL unit in an Annex B stream.
 nalHeaders :: ByteString -> [Word8]
 nalHeaders frame = maybe [] (\(header, _) -> header : nalHeaders unit) (BS.uncons unit)
   where unit = BS.drop 3 . snd $ BS.breakSubstring (BS.pack [0, 0, 1]) frame

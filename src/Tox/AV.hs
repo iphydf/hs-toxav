@@ -25,6 +25,7 @@ module Tox.AV
   , sendAudio
   , sendVideo
   , videoStats
+  , videoEncoderName
     -- * Re-exports
   , VideoStats (..)
   , BitRates (..)
@@ -52,7 +53,7 @@ import           Control.Concurrent      (ThreadId, forkIO, killThread,
 import           Control.Concurrent.Chan (Chan, newChan, readChan, writeChan)
 import           Control.Concurrent.MVar (MVar, modifyMVar, modifyMVar_,
                                           newEmptyMVar, newMVar, readMVar,
-                                          takeMVar, tryPutMVar)
+                                          takeMVar, tryPutMVar, tryTakeMVar)
 import           Control.Monad           (forM_, forever, unless, void, when)
 import           Data.Bits               ((.&.))
 import           Data.ByteString         (ByteString)
@@ -83,10 +84,9 @@ import           Tox.AV.Session          (BitRates (..), Control (..), End (..),
                                           VideoStats (..), losslessIds,
                                           lossyIds)
 
--- | How to send a friend a packet, its id included. The functions are
--- called with the calls locked, so that packets go out in order: they must
--- queue the packet without waiting for it to go, and not call back into
--- 'ToxAV'.
+-- | How to send a friend a packet, its id included. We call these with the
+-- calls locked, so that packets go out in order: they must queue the packet
+-- without waiting for it to go, and not call back into 'ToxAV'.
 data Transport f = Transport
   { sendLossless :: f -> ByteString -> IO ()
   , sendLossy    :: f -> ByteString -> IO ()
@@ -98,8 +98,8 @@ data Event f
     -- ^ The friend answered, or changed what they send and accept.
   | Ended f End
   | AudioReceived f Word16 MediaTime AudioFrame
-    -- ^ The frame's number, one more than the last's, so that the client can
-    -- tell which never came, and when it was captured.
+    -- ^ Numbers count up by one, so that the client can tell which frames
+    -- never came. The time is when it was captured.
   | VideoReceived f MediaTime Picture
   deriving (Eq, Show)
 
@@ -117,28 +117,36 @@ flag f caps = caps .&. f == f
 data CallCodecs = CallCodecs
   { audioOut      :: MVar (Maybe ((Int, Int), AudioEncoder)) -- ^ By sampling rate and channels.
   , audioIn       :: MVar (Maybe (AudioKey, AudioDecoder))
-  , videoOut      :: MVar (Maybe ((Codec, Int, Int, Int), VideoEncoder))
-    -- ^ By codec, width, height and bit rate in bits per second.
+  , videoOut      :: MVar (Maybe VideoOut)
   , videoIn       :: MVar (Map.Map Codec VideoDecoder)
   , videoWaiting  :: MVar Waiting
   , videoWake     :: MVar () -- ^ Full once frames wait.
   , videoDecoding :: ThreadId -- ^ Decodes the frames that wait, in order.
   }
 
+data VideoOut = VideoOut
+  { outSize     :: (Codec, Int, Int) -- ^ The codec, width and height it's for.
+  , outBitRate  :: Int -- ^ In bits per second.
+  , outEncoder  :: VideoEncoder
+  , outCaptured :: Map.Map Word64 MediaTime
+    -- ^ When the pictures still in the encoder were captured, keyed by when we
+    -- gave them to it.
+  }
+
 -- | Frames to decode, and whether we skip frames until a key frame.
 data Waiting = Waiting Bool (Seq (Codec, MediaTime, ByteString))
 
--- | A frame joins those waiting to be decoded. With as many waiting as come
--- between our key frames, the decoder can't keep up: they go, as do the
--- frames up to the next key frame, which decodes without them.
+-- | Queue a frame to decode. Once as many frames wait as come between our key
+-- frames, the decoder can't keep up: we drop them and skip to the next key
+-- frame, which decodes without them.
 wait :: (Codec, MediaTime, ByteString) -> Waiting -> Waiting
 wait x@(codec, _, frame) (Waiting skipping frames)
   | Codec.keyFrame codec frame = Waiting False (frames |> x)
   | skipping || Seq.length frames >= Codec.keyFrameInterval codec = Waiting True Seq.empty
   | otherwise = Waiting False (frames |> x)
 
--- | A decoder's sampling rate and channels, and the samples per channel in
--- the last frame it decoded and when that was sent.
+-- | A decoder's sampling rate and channels, then the length of the last frame
+-- it decoded (samples per channel) and when that frame was sent.
 data AudioKey = AudioKey Int Int Int MediaTime
 
 data ToxAV f = ToxAV
@@ -147,13 +155,14 @@ data ToxAV f = ToxAV
   , avCodecs    :: MVar (Map.Map f CallCodecs)
   , avEvents    :: Chan (Event f)
   , avWaiting   :: IORef Int -- ^ Events the client hasn't taken yet.
+  , avCallOn    :: MVar () -- ^ Full during a call. The ticker waits for it.
   , avTicker    :: ThreadId
   }
 
 now :: IO Word64
 now = (`div` 1000000) <$> getMonotonicTimeNSec
 
--- | Our time, for when the frames we send were captured.
+-- | Get our time, for when the frames we send were captured.
 clock :: IO MediaTime
 clock = MediaTime . fromIntegral <$> now
 
@@ -169,12 +178,16 @@ new transport = do
   codecs <- newMVar Map.empty
   events <- newChan
   waiting <- newIORef 0
-  fixIO $ \av -> ToxAV transport sessionVar codecs events waiting <$> forkIO (myThreadId >>= (`labelThread` "toxav ticker") >> forever (do
+  callOn <- newEmptyMVar
+  fixIO $ \av -> ToxAV transport sessionVar codecs events waiting callOn <$> forkIO (myThreadId >>= (`labelThread` "toxav ticker") >> forever (do
+    -- Without a call, it sleeps until one starts rather than waking a phone
+    -- ten times a second.
+    readMVar callOn
     threadDelay (tickInterval * 1000)
     t <- now
     void $ run av (Right . Session.tick t)))
 
--- | Hangs up every call.
+-- | Hang up every call.
 kill :: Ord f => ToxAV f -> IO ()
 kill av = do
   killThread (avTicker av)
@@ -187,7 +200,8 @@ nextEvent av = readChan (avEvents av) <* atomicModifyIORef' (avWaiting av) (\n -
 waitingEvents :: ToxAV f -> IO Int
 waitingEvents = readIORef . avWaiting
 
--- | Nothing when not in a call with the friend.
+-- | Get the video stats of the call with the friend. 'Nothing' when not in a
+-- call.
 videoStats :: Ord f => ToxAV f -> f -> IO (Maybe VideoStats)
 videoStats av f = Session.videoStats f <$> readMVar (avSession av)
 
@@ -202,13 +216,15 @@ maxWaitingMedia = 100
 emitMedia :: ToxAV f -> Event f -> IO ()
 emitMedia av event = readIORef (avWaiting av) >>= \waiting -> when (waiting < maxWaitingMedia) $ emit av event
 
--- | Sends the step's packets with the calls locked, then decodes the media
--- and tells the client.
+-- | Send the step's packets with the calls locked, then decode the media and
+-- tell the client.
 run :: Ord f => ToxAV f -> (Session f -> Either Refusal (Session f, [Output f])) -> IO (Either Refusal ())
 run av f = do
   result <- modifyMVar (avSession av) $ \s -> case f s of
     Left refusal        -> pure (s, Left refusal)
-    Right (s', outputs) -> (,) s' . Right . concat <$> mapM send outputs
+    Right (s', outputs) -> do
+      if Session.ticking s' then void (tryPutMVar (avCallOn av) ()) else void (tryTakeMVar (avCallOn av))
+      (,) s' . Right . concat <$> mapM send outputs
   traverse deliverAll result
   where
     -- A lost audio frame may be recovered from the one after it.
@@ -257,8 +273,8 @@ codecsOf av f = modifyMVar (avCodecs av) $ \m -> case Map.lookup f m of
       frames <- modifyMVar (videoWaiting c) $ \(Waiting skipping frames) -> pure (Waiting skipping Seq.empty, frames)
       forM_ frames $ \(codec, time, frame) -> modifyMVar_ (videoIn c) (decodeVideo av f codec time frame))
 
--- | Frees the codecs of a call that ended, each once it is done with what it
--- is encoding or decoding.
+-- | Free the codecs of a call that ended, each once it is done with what it is
+-- encoding or decoding.
 dropCodecs :: Ord f => ToxAV f -> f -> IO ()
 dropCodecs av f =
   modifyMVar (avCodecs av) (\m -> pure (Map.delete f m, Map.lookup f m)) >>= mapM_ closeCodecs
@@ -268,7 +284,7 @@ closeCodecs c = do
   killThread (videoDecoding c)
   modifyMVar_ (audioOut c) $ \x -> Nothing <$ mapM_ (Codec.close . snd) x
   modifyMVar_ (audioIn c) $ \x -> Nothing <$ mapM_ (Codec.close . snd) x
-  modifyMVar_ (videoOut c) $ \x -> Nothing <$ mapM_ (Codec.close . snd) x
+  modifyMVar_ (videoOut c) $ \x -> Nothing <$ mapM_ (Codec.close . outEncoder) x
   modifyMVar_ (videoIn c) $ \x -> Map.empty <$ mapM_ Codec.close x
 
 using :: Ord f => (CallCodecs -> MVar a) -> ToxAV f -> f -> (a -> IO (a, b)) -> IO b
@@ -277,7 +293,8 @@ using part av f action = codecsOf av f >>= \c -> modifyMVar (part c) action
 samplingRates :: [Int]
 samplingRates = [8000, 12000, 16000, 24000, 48000]
 
--- | Sampling rate and Opus packet.
+-- | Parse an audio payload: the sampling rate (4 bytes, big-endian), then the
+-- Opus packet.
 audioPayload :: ByteString -> Maybe (Int, ByteString)
 audioPayload bytes
   | BS.length rateBytes == 4, rate `elem` samplingRates = Just (rate, opus)
@@ -286,9 +303,9 @@ audioPayload bytes
     (rateBytes, opus) = BS.splitAt 4 bytes
     rate = BS.foldl' (\acc b -> acc * 256 + fromIntegral b) 0 rateBytes
 
--- | Audio frames in order with their numbers, 'Nothing' for a lost one. We
--- recover it from the frame after it, or make it up, timed to follow the
--- frame before it.
+-- | Decode audio frames in order with their numbers, 'Nothing' for a lost one.
+-- We recover a lost frame from the frame after it, or make it up, timed to
+-- follow the frame before it.
 decodeAudio :: [(Word16, Maybe (MediaTime, ByteString))] -> Maybe (AudioKey, AudioDecoder) -> IO (Maybe (AudioKey, AudioDecoder), [(Word16, MediaTime, AudioFrame)])
 decodeAudio frames dec = case frames of
   [] -> pure (dec, [])
@@ -339,7 +356,7 @@ decodeVideo av f codec time frame decoders = do
     decoded picture = counted Session.pictureDecoded >> emitMedia av (uncurry (VideoReceived f) picture)
     counted g = modifyMVar_ (avSession av) (pure . g f)
 
--- | A packet from the friend, its id included.
+-- | Handle a packet from the friend, its id included.
 receivePacket :: Ord f => ToxAV f -> f -> ByteString -> IO ()
 receivePacket av f packet = do
   t <- now
@@ -365,7 +382,7 @@ control av f ctl = do
     _                  -> pure ()
   pure result
 
--- | In kilobits per second, 0 to stop sending.
+-- | Set a bit rate in kilobits per second, 0 to stop sending.
 setBitRate :: Ord f => ToxAV f -> f -> Media -> Int -> IO (Either Refusal ())
 setBitRate av f m rate = run av (Session.setBitRate f m (fromIntegral rate))
 
@@ -374,7 +391,7 @@ data SendError
   | InvalidFrame
   deriving (Eq, Show)
 
--- | One frame of 2.5 to 60 ms at a sampling rate Opus takes, with 1 or 2
+-- | Send one frame of 2.5 to 60 ms at a sampling rate Opus takes, with 1 or 2
 -- channels, and when its first sample was captured by 'clock'.
 sendAudio :: Ord f => ToxAV f -> f -> MediaTime -> AudioFrame -> IO (Either SendError ())
 sendAudio av f captured (AudioFrame rate channels pcm)
@@ -400,7 +417,7 @@ sendAudio av f captured (AudioFrame rate channels pcm)
         Just packet -> either (Left . NotSending) Right <$>
           run av (Session.sendAudio captured f (fromIntegral rate) packet)
 
--- | A picture, and when it was captured by 'clock'. A codec other than VP8
+-- | Send a picture, and when it was captured by 'clock'. A codec other than VP8
 -- that doesn't work is given up for the call, and the picture goes as VP8.
 sendVideo :: Ord f => ToxAV f -> f -> MediaTime -> Picture -> IO (Either SendError ())
 sendVideo av f captured picture
@@ -412,27 +429,48 @@ sendVideo av f captured picture
         let codec = Session.videoCodec f s
             Picture w h _ _ _ = picture
             bitRate = maybe 0 (fromIntegral . videoBitRate) (Session.bitRates f s) * 1000
-            key = (codec, w, h, bitRate)
+            size = (codec, w, h)
+            fresh current = do
+              mapM_ (Codec.close . outEncoder) current
+              fmap (\e -> (VideoOut size bitRate e Map.empty, True)) <$> Codec.videoEncoder codec w h bitRate
         frames <- using videoOut av f $ \current -> do
-          (enc, fresh) <- case current of
-            Just (k, enc) | k == key -> pure (Just enc, False)
-            _ -> do
-              mapM_ (Codec.close . snd) current
-              (, True) <$> Codec.videoEncoder codec w h bitRate
-          case enc of
-            Nothing -> pure (Nothing, Nothing)
+          out <- case current of
+            Just o | outSize o == size -> do
+              live <- if outBitRate o == bitRate then pure True else Codec.setVideoBitRate (outEncoder o) bitRate
+              if live then pure (Right (o { outBitRate = bitRate }, False)) else fresh current
+            _ -> fresh current
+          case out of
+            Left why -> pure (Nothing, Left why)
             -- An encoder that failed may stay broken (browsers' do), so the
             -- next picture gets a new one.
-            Just e -> Codec.encodeVideo e t (fresh || Session.wantsKeyFrame f s) picture >>= \case
-              Nothing -> (Nothing, Nothing) <$ Codec.close e
-              encoded -> pure (Just (key, e), encoded)
+            Right (o, fresh') -> Codec.encodeVideo (outEncoder o) t (fresh' || Session.wantsKeyFrame f s) picture >>= \case
+              Nothing -> do
+                err <- Codec.videoEncoderError (outEncoder o)
+                Codec.close (outEncoder o)
+                pure (Nothing, Left (Codec.encoderName (outEncoder o) <> " couldn't encode a picture" <> (if null err then "" else ": " <> err)))
+              Just encoded ->
+                let waiting = Map.insert t captured (outCaptured o)
+                    stamped = [ (Map.findWithDefault captured time waiting, isKey, bytes) | (time, isKey, bytes) <- encoded ]
+                    -- Pictures before the last one out won't come out later.
+                    left = case reverse encoded of
+                      (time, _, _) : _ -> snd (Map.split time waiting)
+                      []               -> waiting
+                in pure (Just o { outCaptured = left }, Right stamped)
         case frames of
-          Nothing
+          Left why
             | codec /= VP8 -> do
-                modifyMVar_ (avSession av) (pure . Session.encoderFailed f codec)
-                using videoOut av f $ \current -> (Nothing, ()) <$ mapM_ (Codec.close . snd) current
+                modifyMVar_ (avSession av) (pure . Session.encoderFailed f codec why)
+                using videoOut av f $ \current -> (Nothing, ()) <$ mapM_ (Codec.close . outEncoder) current
                 sendVideo av f captured picture
             | otherwise -> pure (Left InvalidFrame)
-          Just fs -> do
-            sent <- mapM (\(isKey, bytes) -> run av (Session.sendVideo captured f codec isKey bytes)) fs
+          Right fs -> do
+            sent <- mapM (\(time, isKey, bytes) -> run av (Session.sendVideo time f codec isKey bytes)) fs
             pure (either (Left . NotSending) (const (Right ())) (sequence sent))
+
+-- | Get the name of what we send the friend's video with ('Nothing' until we
+-- send some), and why encoders we'd rather have used didn't work.
+videoEncoderName :: Ord f => ToxAV f -> f -> IO (Maybe String)
+videoEncoderName av f = do
+  failed <- Session.failedEncoders f <$> readMVar (avSession av)
+  using' <- Map.lookup f <$> readMVar (avCodecs av) >>= maybe (pure Nothing) (fmap (fmap (Codec.encoderName . outEncoder)) . readMVar . videoOut)
+  pure $ (<> concat [ ", as " <> show codec <> " didn't work: " <> why | (codec, why) <- failed ]) <$> using'

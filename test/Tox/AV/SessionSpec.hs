@@ -37,7 +37,7 @@ start codecs = foldl' (\w side -> deliver side (connect side w)) world [A, B]
       let (s', outs) = connection (other side) True (worldSessions w Map.! side)
       in (w { worldSessions = Map.insert side s' (worldSessions w) }, outs)
 
--- | Hands the packets a side sent to the other side, until nothing is left.
+-- | Hand the packets a side sent to the other side, until nothing is left.
 deliver :: Side -> (World, [Output Side]) -> World
 deliver side (world, outputs) = foldl' one world outputs
   where
@@ -61,7 +61,7 @@ refusal side f w = either Just (const Nothing) (f (worldSessions w Map.! side))
 told :: Side -> World -> [Output Side]
 told side = Map.findWithDefault [] side . worldOutputs
 
--- | What a side sends in answer to a packet.
+-- | Get what a side sends in answer to a packet.
 answers :: Side -> BS.ByteString -> World -> [Output Side]
 answers side packet w = snd (receive 0 (other side) packet (worldSessions w Map.! side))
 
@@ -91,6 +91,14 @@ spec = do
       [ AudioIn A 0 (Just (MediaTime 20, BS.pack [0, 0, 0xBB, 0x80] <> opus))
       , VideoIn A VP8 (MediaTime 30) picture
       ]
+
+  it "needs ticks only while a call is on" $ do
+    let ringing = act A (call 0 B both) (start [VP8])
+        ticks w = map (ticking . (worldSessions w Map.!)) [A, B]
+    ticks (start [VP8]) `shouldBe` [False, False]
+    ticks ringing `shouldBe` [False, False]
+    ticks talking `shouldBe` [True, True]
+    ticks (act A (control B Cancel) talking) `shouldBe` [False, False]
 
   it "tells the friend when we hang up" $ do
     let w = act A (control B Cancel) talking
@@ -147,6 +155,12 @@ spec = do
         (_, outs) = tick Bandwidth.interval (worldSessions w Map.! B)
     outs `shouldBe` [SendLossy A (Bandwidth.encode (Report 0 5))]
 
+  it "reports audio frames that never came as lost, each as long as one that did" $ do
+    let frame n = RTP.packets Audio (Frame n (MediaTime (20 * fromIntegral n)) 1 mempty (BS.replicate 5 0))
+        b = foldl' (\s p -> fst (receive 0 A p s)) (worldSessions talking Map.! B) (concatMap frame [0, 3, 4, 5])
+        (_, outs) = tick Bandwidth.interval b
+    outs `shouldBe` [SendLossy A (Bandwidth.encode (Report 10 20))]
+
   it "sends key frames first and when asked" $ do
     let sent = act A (sendVideo (MediaTime 0) B VP8 False BS.empty)
         w7 = iterate sent talking !! 7
@@ -158,5 +172,6 @@ spec = do
   it "sends H.264 to a friend that decodes it, as both say when the call starts" $ do
     let w = act B (answer 0 A both) (act A (call 0 B both) (start [VP8, H264]))
     (videoCodec B (worldSessions w Map.! A), videoCodec A (worldSessions w Map.! B)) `shouldBe` (H264, H264)
-    videoCodec B (encoderFailed B H264 (worldSessions w Map.! A)) `shouldBe` VP8
+    let failed = encoderFailed B H264 "broken" (worldSessions w Map.! A)
+    (videoCodec B failed, failedEncoders B failed) `shouldBe` (VP8, [(H264, "broken")])
     videoCodec B (worldSessions talking Map.! A) `shouldBe` VP8

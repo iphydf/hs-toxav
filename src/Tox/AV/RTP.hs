@@ -96,11 +96,11 @@ codecOf flags
 newtype MediaTime = MediaTime Word32
   deriving (Eq, Ord, Show)
 
--- | How many milliseconds the first time comes after the second.
+-- | Get how many milliseconds the first time comes after the second.
 since :: MediaTime -> MediaTime -> Int
 since (MediaTime a) (MediaTime b) = fromIntegral (fromIntegral (a - b) :: Int32)
 
--- | Some milliseconds later, or earlier if negative.
+-- | Move a time some milliseconds later, or earlier if negative.
 later :: Int -> MediaTime -> MediaTime
 later ms (MediaTime t) = MediaTime (t + fromIntegral ms)
 
@@ -118,7 +118,7 @@ headerSize = 80
 maxPacketSize = 1373
 maxPieceSize = maxPacketSize - 1 - headerSize
 
--- | Ids included, in order.
+-- | Cut a frame into packets, ids included, in order.
 packets :: Media -> Frame -> [ByteString]
 packets m (Frame sequ (MediaTime timestamp) ssrc flags bytes) =
   [ LBS.toStrict . B.toLazyByteString $ header offset <> B.byteString piece
@@ -157,8 +157,8 @@ data Piece = Piece
   , pieceData      :: ByteString
   } deriving (Eq, Show)
 
--- | A packet, its id included, that holds a non-empty piece lying within its
--- frame.
+-- | Parse a packet, id included, that holds a non-empty piece lying within
+-- its frame.
 parse :: ByteString -> Maybe Piece
 parse packet = do
   (ident, rest) <- BS.uncons packet
@@ -189,7 +189,7 @@ getHeader m = do
         | otherwise = (fromIntegral offsetLower, fromIntegral totalLower)
   pure $ Piece m sequ (MediaTime timestamp) flags (fromIntegral offset') (fromIntegral total') BS.empty
 
--- | How many frames the second sequence number comes after the first,
+-- | Get how many frames the second sequence number comes after the first,
 -- negative for before.
 ahead :: Word16 -> Word16 -> Int
 ahead from to = fromIntegral (fromIntegral (to - from) :: Int16)

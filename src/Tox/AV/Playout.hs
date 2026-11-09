@@ -35,7 +35,7 @@ data Playout = Playout
   , audioDelays :: Delays
   , videoDelays :: Delays
   , pending     :: Seq (Ms, Ms, AudioFrame)
-    -- ^ Where each frame goes, and how long of audio before it never came.
+    -- ^ Where each frame goes, and how many ms of audio before it never came.
   , lastAudio   :: Maybe (Word16, Ms, Ms)
     -- ^ The last frame's number, where it went, and how long it was.
   , stream      :: Maybe Stream
@@ -49,7 +49,7 @@ data Playout = Playout
 data Stats = Stats
   { spedUp     :: Int -- ^ Pitch periods left out.
   , slowedDown :: Int -- ^ Pitch periods played twice.
-  , madeUp     :: Int -- ^ Blocks of audio made up: that never came, or ran out.
+  , madeUp     :: Int -- ^ Blocks we made up, as audio never came or ran out.
   , skipped    :: Int -- ^ Jumps ahead when too far behind.
   } deriving (Eq, Show)
 
@@ -96,19 +96,19 @@ tooFarBehind = 200
 fadeMs :: Ms
 fadeMs = 60
 
--- | Pictures are big, so this many at most wait.
+-- | At most this many pictures wait, as they're big.
 maxPictures :: Int
 maxPictures = 30
 
--- | So that a client that doesn't pull audio doesn't fill its memory.
+-- | At most this many audio frames wait to be pulled, so that a client that
+-- doesn't pull audio doesn't fill its memory.
 maxPending :: Int
 maxPending = 100
 
--- | A decoded audio frame, its number, when it was captured and when it came.
--- Numbers count up by one a frame, so each frame follows the last, after any
--- that never came. Times only guide where frames go slowly: they jitter,
--- c-toxcore's are when they were sent, and the sender's clock drifts from its
--- samples.
+-- | Add an audio frame. Numbers count up by one a frame, so each frame follows
+-- the last, after any that never came. Times only nudge where frames go: they
+-- jitter, c-toxcore stamps frames when they were sent, and the sender's clock
+-- drifts from its samples.
 audio :: MediaTime -> Word16 -> MediaTime -> AudioFrame -> Playout -> Playout
 audio came number captured frame p0 = p
   { audioDelays = addDelay (c - t) (audioDelays p)
@@ -126,7 +126,7 @@ audio came number captured frame p0 = p
           e = at + fromIntegral k * len
       _ -> (s, 0)
 
--- | Leaves out the oldest frames past 'maxPending', as if they never came.
+-- | Leave out the oldest frames past 'maxPending', as if they never came.
 bounded :: Seq (Ms, Ms, AudioFrame) -> Seq (Ms, Ms, AudioFrame)
 bounded = \case
   (_, missing, frame) :<| (t, missing', next) :<| rest
@@ -136,7 +136,6 @@ bounded = \case
 frameMs :: AudioFrame -> Ms
 frameMs (AudioFrame rate channels pcm) = fromIntegral (V.length pcm `div` channels) * 1000 / fromIntegral rate
 
--- | A decoded picture, when it was captured and when it came.
 picture :: MediaTime -> MediaTime -> Picture -> Playout -> Playout
 picture came captured pic p0 = p
   { videoDelays = addDelay (c - s) (videoDelays p)
@@ -154,10 +153,11 @@ senderMs, ourMs :: Playout -> MediaTime -> Ms
 senderMs p t = maybe 0 (fromIntegral . since t . fst) (bases p)
 ourMs p t = maybe 0 (fromIntegral . since t . snd) (bases p)
 
--- | The delay both audio and video aim for, as long as the slower needs, and
--- the least audio may fall to: three quarters of its delays as in NetEQ, and
--- how far ahead it's pulled, but never under video's need, as WebRTC does.
--- Each needs to have come by the time it's pulled or asked for.
+-- | Get the delay that both audio and video aim for (as long as the slower one
+-- needs), and the least that audio may fall to: three quarters of its delay
+-- (as in NetEQ) plus how far ahead it's pulled, but never under what video
+-- needs (as WebRTC does). Each needs to have come by the time it's pulled or
+-- asked for.
 target :: Playout -> Maybe (Ms, Ms)
 target p = aim <$> nonEmpty (catMaybes [audioNeed, videoNeed])
   where
@@ -167,8 +167,8 @@ target p = aim <$> nonEmpty (catMaybes [audioNeed, videoNeed])
     videoNeed = (+ videoAhead) <$> enough (videoDelays p)
     aim needs = (maximum needs, max (maybe 0 ((+ audioAhead) . (* 0.75)) audioDelay) (fromMaybe 0 videoNeed))
 
--- | The next 10 ms of audio, pulled at one time to be heard from another,
--- and when its first sample was captured. Nothing until the audio starts.
+-- | Pull the next 10 ms of audio at one time, to be heard at another, with the
+-- time its first sample was captured. 'Nothing' until the audio starts.
 pull :: MediaTime -> MediaTime -> Playout -> (Maybe (MediaTime, AudioFrame), Playout)
 pull at heardAt p0 = case (bases p, target p, stream p) of
   (Just (first, _), Just aim, Just st) ->
@@ -180,8 +180,8 @@ pull at heardAt p0 = case (bases p, target p, stream p) of
     now = ourMs timed heardAt
     p = maybe timed (\(d, _) -> admit now d timed) (target timed)
 
--- | Moves waiting frames into the audio, starting it once the first has
--- waited the delay.
+-- | Move waiting frames into the audio, and start it once the first has waited
+-- the delay.
 admit :: Ms -> Ms -> Playout -> Playout
 admit now d p = case (stream p, Seq.viewl (pending p)) of
   (_, EmptyL) -> p
@@ -195,9 +195,9 @@ admit now d p = case (stream p, Seq.viewl (pending p)) of
     start s (AudioFrame rate channels pcm) = Stream rate channels s pcm V.empty Nothing 0
     madeUpFor made counts = counts { madeUp = madeUp counts + ceiling (made / blockMs) }
 
--- | Adds a frame to the end of the audio, after audio made up for what never
--- came before it, and how many ms that is. Nothing to start over, after a
--- long gap or with a new sampling rate.
+-- | Add a frame after audio made up for what never came before it, and return
+-- how many ms it made up. Return 'Nothing' to start over, after a long gap or
+-- with a new sampling rate.
 append :: Ms -> Ms -> AudioFrame -> Stream -> Maybe (Stream, Ms)
 append t missing (AudioFrame rate channels pcm) st
   | (rate, channels) /= (streamRate st, streamChannels st) || abs gap > tooFarBehind = Nothing
@@ -217,8 +217,8 @@ append t missing (AudioFrame rate channels pcm) st
       | missing > stoodIn = bridge st (samplesIn st (missing - stoodIn)) pcm
       | otherwise = (V.empty, pcm)
 
--- | Audio made up from the end of the audio so far for samples that never
--- came, and the frame after them faded in from more of it.
+-- | Make up audio from the end of the audio so far for samples that never
+-- came, and fade in the frame after them from more of it.
 bridge :: Stream -> Int -> Pcm -> (Pcm, Pcm)
 bridge st n pcm = (made, crossfade st more (V.take (m * c) pcm) <> V.drop (m * c) pcm)
   where
@@ -234,15 +234,15 @@ bridge st n pcm = (made, crossfade st more (V.take (m * c) pcm) <> V.drop (m * c
 durationMs :: Stream -> Pcm -> Ms
 durationMs st pcm = fromIntegral (frames st pcm) * 1000 / fromIntegral (streamRate st)
 
--- | Samples per channel.
+-- | Count the samples per channel.
 frames :: Stream -> Pcm -> Int
 frames st pcm = V.length pcm `div` streamChannels st
 
 samplesIn :: Stream -> Ms -> Int
 samplesIn st ms = round (ms * fromIntegral (streamRate st) / 1000)
 
--- | The next block, when its first sample was captured, and the stream after
--- it.
+-- | Play the next block. Return the block, when its first sample was captured,
+-- and the stream after the block.
 play :: Ms -> (Ms, Ms) -> Stream -> Stats -> (Ms, AudioFrame, Stream, Stats)
 play now aim st0 counts0 = (position st2, AudioFrame (streamRate st2) (streamChannels st2) block, st', counts2)
   where
@@ -267,8 +267,9 @@ play now aim st0 counts0 = (position st2, AudioFrame (streamRate st2) (streamCha
 lastFrames :: Stream -> Int -> Pcm -> Pcm
 lastFrames st n pcm = V.drop (V.length pcm - n * streamChannels st) pcm
 
--- | Speeds up or slows down a pitch period to keep to the delay, or jumps
--- ahead when far behind. Above the delay, the band is NetEQ's.
+-- | Speed up or slow down a pitch period to keep to the delay, or jump ahead
+-- when far behind. We speed up above the delay and slow down below
+-- the low mark, at least 20 ms apart as in NetEQ.
 adjust :: Ms -> (Ms, Ms) -> Stream -> Stats -> (Stream, Stats)
 adjust now (d, low) st counts
   | behind - d > tooFarBehind, have > blockMs =
@@ -286,7 +287,7 @@ adjust now (d, low) st counts
     ms l = fromIntegral l * 1000 / fromIntegral (streamRate st)
     splice = alikePeriod st (buffered st)
 
--- | Leaves out some milliseconds at the start, fading across the cut.
+-- | Leave out some milliseconds at the start, fading across the cut.
 cutOut :: Ms -> Stream -> Stream
 cutOut cut st = st
   { position = position st + durationMs st (V.take (n * c) pcm)
@@ -298,8 +299,8 @@ cutOut cut st = st
     n = samplesIn st cut
     m = min (samplesIn st minPeriodMs) (frames st pcm - n)
 
--- | A pitch period at the start that repeats closely enough to leave out or
--- play twice unheard. Anything goes when it's quiet.
+-- | Find a pitch period at the start that repeats closely enough to leave out
+-- or play twice unheard. Anything goes when it's quiet.
 alikePeriod :: Stream -> Pcm -> Maybe Int
 alikePeriod st pcm
   | V.length x < 2 * samplesIn st minPeriodMs = Nothing
@@ -325,7 +326,7 @@ crossfade st from to = V.imap mix to
       let w = (fromIntegral (i `div` streamChannels st) + 0.5) / fromIntegral n :: Double
       in round (fromIntegral (from V.! i) * (1 - w) + fromIntegral b * w)
 
--- | Fades from the made-up audio into the real audio that came after it.
+-- | Fade from the made-up audio into the real audio that came after it.
 merge :: Stream -> Stream
 merge st = case concealing st of
   Just _ | not (V.null (buffered st)) ->
@@ -336,8 +337,8 @@ merge st = case concealing st of
           , concealing = Nothing }
   _ -> st
 
--- | Audio made up from the last pitch period heard, fading out, and how far
--- we've got.
+-- | Make up audio from the last pitch period heard, fading out, and return how
+-- far we've got.
 conceal :: Stream -> Int -> (Pcm, Maybe (Pcm, Int))
 conceal st n = done' `seq` (V.generate (n * c) sample, Just (repeated, done'))
   where
@@ -360,14 +361,15 @@ lastPeriod st
   | otherwise = lastFrames st (fst (period (streamRate st) (mono st h))) h
   where h = history st
 
--- | The channels' mean.
+-- | Get the mean of the channels.
 mono :: Stream -> Pcm -> V.Vector Double
 mono st pcm = V.generate (frames st pcm) $ \i ->
   sum [fromIntegral (pcm V.! (i * c + k)) | k <- [0 .. c - 1]] / fromIntegral c
   where c = streamChannels st
 
--- | The pitch period in samples at the start, and how alike the two periods
--- after each other are, 1 at most. Searched at 4 kHz first, as NetEQ does.
+-- | Find the pitch period in samples at the start, and how alike the two
+-- periods after each other are (1 at most). We search at 4 kHz first, as
+-- NetEQ does.
 period :: Int -> V.Vector Double -> (Int, Double)
 period rate x = best (similarity x) [max shortest (rough * factor - factor) .. min longest (rough * factor + factor)]
   where
@@ -378,7 +380,7 @@ period rate x = best (similarity x) [max shortest (rough * factor - factor) .. m
     longest = min (V.length x `div` 2) (round (maxPeriodMs * fromIntegral rate / 1000))
     best f ls = foldr (\l b -> let v = f l in if v > snd b then (l, v) else b) (shortest, -1) ls
 
--- | Normalised correlation of the first two stretches of a length.
+-- | Get the normalised correlation of the first two stretches of a length.
 similarity :: V.Vector Double -> Int -> Double
 similarity x l
   | 2 * l > V.length x || energy == 0 = 0
@@ -388,9 +390,9 @@ similarity x l
     b = V.slice l l x
     energy = sqrt (V.sum (V.map (^ (2 :: Int)) a) * V.sum (V.map (^ (2 :: Int)) b))
 
--- | The picture to show, asked for at one time to be seen from another, if
--- a new one is due, and when it was captured: with the audio captured with
--- it, or after the delay when no audio plays.
+-- | Get the picture to show, asked for at one time to be seen at another, if a
+-- new one is due, and when it was captured. It shows with the audio captured
+-- with it, or after the delay when no audio plays.
 pictureAt :: MediaTime -> MediaTime -> Playout -> (Maybe (MediaTime, Picture), Playout)
 pictureAt at seenAt p0 = case delay of
   Nothing -> (Nothing, p)
@@ -406,8 +408,7 @@ pictureAt at seenAt p0 = case delay of
       Just st | maybe True ((< samplesIn st fadeMs) . snd) (concealing st) -> Just (heardBehind st)
       _ -> fst <$> target p
 
--- | When each lead came and how long it was, the furthest of the last
--- 'leadMemory' first and only those that later ones don't beat after it.
+-- | When each lead came and how long it was, longest first.
 type Leads = Seq (Ms, Ms)
 
 -- | Leads that come back within this long hold the delay, so that it
@@ -421,14 +422,14 @@ lead now l leads = Seq.dropWhileL ((< now - leadMemory) . fst) (Seq.dropWhileR (
 furthest :: Leads -> Ms
 furthest = maybe 0 snd . Seq.lookup 0
 
--- | Delays from capture to us by whole milliseconds, weighed by how recently
--- they came, and the weight of the next.
+-- | Weights of the delays from capture to us, by whole milliseconds. Newer
+-- ones weigh more: the first field is the weight the next one gets.
 data Delays = Delays Double (IntMap.IntMap Double)
 
 noDelays :: Delays
 noDelays = Delays 1 IntMap.empty
 
--- | The first frame counts as two: one that came this many ms later too, as
+-- | The first frame also counts as one that came this many ms later, as
 -- NetEQ starts at 80 ms. Until a few have come, they don't say what's enough.
 startDelay :: Int
 startDelay = 80
@@ -449,7 +450,7 @@ addDelay d (Delays w weights)
     w' = w / forget
     weights' = IntMap.insertWith (+) (round d) w weights
 
--- | The delay 95% of frames came within, as NetEQ aims for.
+-- | Get the delay that 95% of frames came within, as NetEQ aims for.
 enough :: Delays -> Maybe Ms
 enough (Delays _ weights) = go 0 (IntMap.toDescList weights)
   where

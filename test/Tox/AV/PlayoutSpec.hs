@@ -36,15 +36,16 @@ data Run = Run
   , final :: Playout
   }
 
--- | Plays a block heard every 10 ms and asks for the picture seen then,
+-- | Play a block heard every 10 ms and ask for the picture seen then,
 -- until a time, with frames and pictures coming in at their times (when they
 -- came, when they were captured). Frames are numbered in the order given, and
 -- each waits for those before it that come, as Tox.AV passes them on.
 simulate :: Int -> [(Int, Int, AudioFrame)] -> [(Int, Int)] -> Run
 simulate = simulateFrom 0 (const 0)
 
--- | Starting at a time, and pulling each block some ms before it's heard,
--- by when it's heard. The audio comes in up to when it's pulled.
+-- | Like 'simulate', but from a start time, and pulling each block early (how
+-- many ms is a function of when it's heard). Audio comes in up to when each
+-- block is pulled.
 simulateFrom :: Int -> (Int -> Int) -> Int -> [(Int, Int, AudioFrame)] -> [(Int, Int)] -> Run
 simulateFrom start ahead end audios pics = go start (sortOn came inOrder) (sortOn fst pics) empty [] []
   where
@@ -68,20 +69,20 @@ simulateFrom start ahead end audios pics = go start (sortOn came inOrder) (sortO
                (maybe hs (\(captured, b) -> (now, ago captured, b) : hs) block)
                (maybe ss (\(captured, _) -> (now, ago captured) : ss) pic)
 
--- | Frames every 20 ms for a while, each coming after a delay.
+-- | Make frames every 20 ms for a while, each coming after a delay.
 frames :: Int -> (Int -> Int) -> [(Int, Int, AudioFrame)]
 frames count delay = [(20 * n + delay n, 20 * n, tone n) | n <- [0 .. count - 1]]
 
 samples :: [(Int, Int, AudioFrame)] -> V.Vector Int
 samples hs = V.map fromIntegral (V.concat [audioSamples b | (_, _, b) <- hs])
 
--- | Whether the samples are a stretch of the tone as it was sent.
+-- | Check if the samples are a stretch of the tone as it was sent.
 asSent :: V.Vector Int -> Bool
 asSent x = any (\i -> V.slice i (V.length x) sent == x)
   [i | i <- [0 .. V.length sent - V.length x], V.slice i 8 sent == V.take 8 x]
   where sent = samples [(0, 0, tone n) | n <- [0 .. 599]]
 
--- | All the same, and at most this.
+-- | Check that the values are all the same, and at most this.
 steadyWithin :: Int -> [Int] -> Bool
 steadyWithin most = \case
   d : rest -> d <= most && all (== d) rest
@@ -90,16 +91,16 @@ steadyWithin most = \case
 delaysFrom :: Int -> Run -> [Int]
 delaysFrom from r = [d | (t, d, _) <- heard r, t >= from]
 
--- | The biggest step from one sample to the next. The tone's own is 301.
+-- | Get the biggest step from one sample to the next. The tone's own is 301.
 biggestStep :: V.Vector Int -> Int
 biggestStep x = V.maximum (V.map abs (V.zipWith (-) (V.tail x) x))
 
--- | The quietest peak over each period of the tone, 10000 when nothing
+-- | Get the quietest peak over each period of the tone, 10000 when nothing
 -- cancels out.
 quietestPeak :: V.Vector Int -> Int
 quietestPeak x = minimum [V.maximum (V.map abs (V.slice i 209 x)) | i <- [0, 209 .. V.length x - 209]]
 
--- | Crossings of zero a second, twice the pitch.
+-- | Count the crossings of zero a second, twice the pitch.
 crossings :: V.Vector Int -> Double
 crossings x = fromIntegral (V.length (V.filter id (V.zipWith (\a b -> (a < 0) /= (b < 0)) x (V.tail x))))
   * 48000 / fromIntegral (V.length x)
@@ -178,7 +179,7 @@ spec = do
   it "makes up audio for frames that never came, and fades back into the rest" $ do
     -- Frames captured from 1 s to 1.06 s never come.
     let r = simulate 2900 [(if n >= 50 && n <= 52 then 10000 else 20 * n + 30, 20 * n, tone n) | n <- [0 .. 149]] []
-    -- 60 ms, in blocks it needn't line up with.
+    -- 60 ms: 6 blocks of 10 ms, or 7 if the gap doesn't line up with them.
     madeUp (stats (final r)) `shouldSatisfy` (`elem` [6, 7])
     delaysFrom 1200 r `shouldSatisfy` steadyWithin 50
     biggestStep (samples (heard r)) `shouldSatisfy` (< 450)

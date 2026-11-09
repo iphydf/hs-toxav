@@ -34,7 +34,7 @@ encode :: Report -> ByteString
 encode (Report l r) = LBS.toStrict . B.toLazyByteString $
   B.word8 packetId <> B.word32BE l <> B.word32BE r
 
--- | A packet, its id included.
+-- | Decode a report packet, its id included.
 decode :: ByteString -> Maybe Report
 decode bytes
   | BS.length bytes /= 9 = Nothing
@@ -44,7 +44,7 @@ decode bytes
   where
     get = (,) <$> getWord8 <*> (Report <$> getWord32be <*> getWord32be)
 
--- | Fraction of the bytes lost.
+-- | Get the fraction of the bytes lost.
 loss :: Report -> Double
 loss (Report l r)
   | l == 0 = 0
@@ -68,8 +68,8 @@ received, lost :: Int -> Meter -> Meter
 received n m = m { meterReceived = meterReceived m + fromIntegral n }
 lost n m = m { meterLost = meterLost m + fromIntegral n }
 
--- | A report once an interval has passed with media arriving, also without
--- loss, which tells the friend it may send more.
+-- | Get a report if one is due: once an interval has passed and media came,
+-- even without loss. That tells the friend it may send more.
 due :: Word64 -> Meter -> Maybe (Report, Meter)
 due now m
   | now - meterSince m < interval || meterReceived m + meterLost m == 0 = Nothing

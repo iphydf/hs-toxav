@@ -87,7 +87,8 @@ handle av role = \case
   VideoReceived _ _ got ->
     putStrLn $ "VIDEO_RECEIVED " ++ show (pictureWidth got) ++ " " ++ show (pictureHeight got)
 
--- | 20 ms of 48 kHz mono audio, and a video frame every 100 ms, then hang up.
+-- | Send 20 ms of 48 kHz mono audio, and a video frame every 100 ms, then hang
+-- up.
 talk :: ToxAV PublicKey -> PublicKey -> IO ()
 talk av pk = do
   forM_ [0 .. callSeconds * 50 - 1] $ \i -> do

@@ -6,7 +6,7 @@ import           Test.Hspec
 
 import           Tox.AV.JitterBuffer
 
--- | What plays as the frames arrive.
+-- | Get what plays as the frames arrive.
 played :: [Word16] -> [(Word16, Maybe Word16)]
 played = snd . foldl' step (empty, [])
   where

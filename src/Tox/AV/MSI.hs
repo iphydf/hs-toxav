@@ -64,8 +64,8 @@ headerRequest = 1
 headerError = 2
 headerCapabilities = 3
 
--- | Each header is an id, a size that is always 1, and the value. A 0 ends
--- the message.
+-- | Encode a message. Each header is an id, a size that is always 1, and the
+-- value. A 0 ends the message.
 encode :: Message -> ByteString
 encode (Message request err caps) = BS.pack $
   header headerRequest (Just (fromEnumByte request))
@@ -75,8 +75,9 @@ encode (Message request err caps) = BS.pack $
   where
     header ident = maybe [] (\value -> [ident, 1, value])
 
--- | Like toxcore: the last byte must be 0, a header seen twice keeps its last
--- value, and bytes after a 0 where a header would start are ignored.
+-- | Decode a message like toxcore does: the last byte must be 0, a header seen
+-- twice keeps its last value, and bytes after a 0 where a header would start
+-- are ignored.
 decode :: ByteString -> Maybe Message
 decode bytes
   | BS.null bytes || BS.last bytes /= 0 = Nothing

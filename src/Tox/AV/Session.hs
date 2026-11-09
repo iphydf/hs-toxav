@@ -17,6 +17,7 @@ module Tox.AV.Session
   , connection
   , receive
   , tick
+  , ticking
   , call
   , answer
   , control
@@ -27,6 +28,7 @@ module Tox.AV.Session
   , wantsKeyFrame
   , videoCodec
   , encoderFailed
+  , failedEncoders
   , bitRates
   , VideoStats (..)
   , videoStats
@@ -90,19 +92,19 @@ data Call = Call
   , callHeard      :: Word64
     -- ^ When the friend last reported, or the call began.
   , callPeerH264   :: Bool
-  , callFailed     :: Set.Set Codec -- ^ Encoders that didn't work.
+  , callFailed     :: Map.Map Codec String -- ^ Encoders that didn't work, and why.
   }
 
 -- | How the friend's video came, this call. A frame decoded after a lost one
 -- looks wrong until a key frame, which decodes on its own: the smear.
 data VideoStats = VideoStats
   { framesCame       :: Int
-  , framesIncomplete :: Int -- ^ Some of whose pieces never came.
-  , framesLost       :: Int -- ^ Incomplete ones too.
+  , framesIncomplete :: Int -- ^ Frames with pieces that never came.
+  , framesLost       :: Int -- ^ Including incomplete ones.
   , keyFramesCame    :: Int
   , smears           :: Int
   , smearedFrames    :: Int
-  , smearedMs        :: Int -- ^ Of smears that a key frame ended.
+  , smearedMs        :: Int -- ^ Only smears that a key frame ended.
   , picturesDecoded  :: Int
   , decodeFailures   :: Int
   } deriving (Eq, Show)
@@ -126,8 +128,8 @@ data Output f
   | SendLossy f ByteString
   | Event (Event f)
   | AudioIn f Word16 (Maybe (MediaTime, ByteString))
-    -- ^ Its number, and when it was sent with the sampling rate and Opus
-    -- packet, or 'Nothing' for a lost one.
+    -- ^ The frame's number, and when it was sent with its sampling rate and
+    -- Opus packet ('Nothing' if it was lost).
   | VideoIn f Codec MediaTime ByteString
   deriving (Eq, Show)
 
@@ -167,14 +169,14 @@ data Control
 
 msiId, videoControlId :: Word8
 msiId = 69
--- | 'askKeyFrame' or 'decodesH264', for the friend's video.
+-- | Followed by 'askKeyFrame' or 'decodesH264'.
 videoControlId = 172
 
 askKeyFrame, decodesH264 :: Word8
 askKeyFrame = 0
 decodesH264 = 1
 
--- | Starting a call, we tell the friend what we decode besides VP8.
+-- | When a call starts, tell the friend what we decode besides VP8.
 decodable :: f -> Session f -> [Output f]
 decodable f s = [SendLossless f (BS.pack [videoControlId, decodesH264]) | Set.member H264 (sessionDecoders s)]
 
@@ -183,7 +185,8 @@ losslessIds, lossyIds :: [Word8]
 losslessIds = [msiId, videoControlId]
 lossyIds = [RTP.packetId Audio, RTP.packetId Video, Bandwidth.packetId]
 
--- | Key frames start every call, as C toxcore has no way to ask for one.
+-- | Each call starts with this many key frames, as C toxcore has no way to
+-- ask for one.
 startKeyFrames :: Int
 startKeyFrames = 7
 
@@ -244,7 +247,7 @@ newCall now phase self peer rates = Call
   , callLastReport = Nothing
   , callHeard = now
   , callPeerH264 = False
-  , callFailed = Set.empty
+  , callFailed = Map.empty
   }
 
 capabilities :: BitRates -> Capabilities
@@ -271,7 +274,7 @@ withCall f c s = s { sessionCalls = Map.insert f c (sessionCalls s) }
 withoutCall :: Ord f => f -> Session f -> Session f
 withoutCall f s = s { sessionCalls = Map.delete f (sessionCalls s) }
 
--- | The friend came online or went offline. Going offline ends the call
+-- | Handle a friend coming online or going offline. Going offline ends the call
 -- without a word, ringing or not.
 connection :: Ord f => f -> Bool -> Session f -> Step f
 connection f online s
@@ -281,8 +284,8 @@ connection f online s
   where
     s' = s { sessionConnected = Set.delete f (sessionConnected s) }
 
--- | A packet from the friend with one of 'losslessIds' or 'lossyIds', its id
--- included.
+-- | Handle a packet from the friend with one of 'losslessIds' or 'lossyIds',
+-- its id included.
 receive :: Ord f => Word64 -> f -> ByteString -> Session f -> Step f
 receive now f packet s = case BS.uncons packet of
   Just (ident, body)
@@ -331,8 +334,8 @@ receiveVideoControl f body s = case (BS.unpack body, Map.lookup f (sessionCalls 
     | kind == decodesH264 -> (withCall f c { callPeerH264 = True } s, [])
   _ -> (s, [])
 
--- | How much of our media got through to the friend. What we send follows
--- it.
+-- | Handle a report of how much of our media got through to the friend. What
+-- we send follows the report.
 receiveReport :: Ord f => Word64 -> f -> ByteString -> Session f -> Step f
 receiveReport now f packet s = case (Bandwidth.decode packet, Map.lookup f (sessionCalls s)) of
   (Just report, Just c)
@@ -341,8 +344,8 @@ receiveReport now f packet s = case (Bandwidth.decode packet, Map.lookup f (sess
         (withCall f (adapt now (Bandwidth.loss report) c { callLastReport = Just now, callHeard = now }) s, [])
   _ -> (s, [])
 
--- | Lowers video for loss, or audio if there is no video, and raises video
--- back first, then audio.
+-- | Lower video for loss, or audio if there is no video, and raise video back
+-- first, then audio.
 adapt :: Word64 -> Double -> Call -> Call
 adapt now l c
   | l >= tolerableLoss = lower c { callClean = 0 }
@@ -393,14 +396,17 @@ receivePiece f piece s = case Map.lookup f (sessionCalls s) of
         let c' = c { callMeter = Bandwidth.lost missing (callMeter c) }
         in (if m == Video then counted (\v -> v { framesIncomplete = framesIncomplete v + 1 }) c' else c', outs)
       Assembler.Complete sequ time flags bytes -> case m of
+        -- Frames that never came count as lost, each as long as this one:
+        -- audio goes at a constant bit rate.
         Audio ->
           let (ready, buffer) = JitterBuffer.drain (JitterBuffer.insert sequ (time, bytes) (callAudio c))
-          in (c { callAudio = buffer }, outs ++ map (uncurry (AudioIn f)) ready)
+              missing = length [() | (_, Nothing) <- ready] * BS.length bytes
+          in (c { callAudio = buffer, callMeter = Bandwidth.lost missing (callMeter c) }, outs ++ map (uncurry (AudioIn f)) ready)
         Video
           | maybe True (\l -> RTP.ahead l sequ > 0) (callLastVideo c) ->
               let c' = videoCame (maybe 0 (\l -> RTP.ahead l sequ - 1) (callLastVideo c)) (RTP.hasFlags RTP.keyFrame flags) time c { callLastVideo = Just sequ }
-                  -- A key frame ends the smear. C toxcore's clients don't
-                  -- know the asking, and ignore it.
+                  -- A key frame ends the smear. C toxcore's clients ignore
+                  -- the request.
                   ask = [SendLossless f (BS.pack [videoControlId, askKeyFrame]) | isNothing (callSmearing c), isJust (callSmearing c')]
               in (c', outs ++ ask ++ [VideoIn f (RTP.codecOf flags) time bytes])
           | otherwise -> (c, outs)
@@ -408,8 +414,8 @@ receivePiece f piece s = case Map.lookup f (sessionCalls s) of
 counted :: (VideoStats -> VideoStats) -> Call -> Call
 counted f c = c { callVideoStats = f (callVideoStats c) }
 
--- | A video frame came after this many that didn't, whether it's a key frame,
--- and when it was sent.
+-- | Record a video frame that came after this many that didn't, whether it's a
+-- key frame, and when it was sent.
 videoCame :: Int -> Bool -> MediaTime -> Call -> Call
 videoCame lost key time c = counted tally c { callSmearing = smearing }
   where
@@ -436,8 +442,12 @@ decodeFailed f = withStats f $ \v -> v { decodeFailures = decodeFailures v + 1 }
 withStats :: Ord f => f -> (VideoStats -> VideoStats) -> Session f -> Session f
 withStats f g s = s { sessionCalls = Map.adjust (counted g) f (sessionCalls s) }
 
--- | Bandwidth reports that are due. A friend that stays quiet counts as
--- reporting no loss.
+-- | Check that a call is on, as only then does 'tick' have work to do.
+ticking :: Session f -> Bool
+ticking = any ((== Active) . callPhase) . sessionCalls
+
+-- | Send the bandwidth reports that are due. A friend that stays quiet counts
+-- as reporting no loss.
 tick :: Ord f => Word64 -> Session f -> Step f
 tick now s = (s { sessionCalls = calls }, concat reports)
   where
@@ -490,7 +500,8 @@ control f ctl s = case Map.lookup f (sessionCalls s) of
   where
     push c caps = Right (withCall f c { callSelf = caps } s, [msi f Push Nothing (Just caps)])
 
--- | Starting or stopping to send tells the friend, other changes don't.
+-- | Set a bit rate. Starting or stopping to send tells the friend, but other
+-- changes don't.
 setBitRate :: Ord f => f -> Media -> Word32 -> Session f -> Either Refusal (Step f)
 setBitRate f m rate s = case Map.lookup f (sessionCalls s) of
   Just c | callPhase c == Active -> do
@@ -530,14 +541,14 @@ send captured m f c flags bytes s =
   where
     sequ = Map.findWithDefault 0 m (callSequences c)
 
--- | An Opus packet at a sampling rate.
+-- | Send an Opus packet at a sampling rate.
 sendAudio :: Ord f => MediaTime -> f -> Word32 -> ByteString -> Session f -> Either Refusal (Step f)
 sendAudio captured f rate opus s = do
   c <- sending Audio f s
   let payload = LBS.toStrict (B.toLazyByteString (B.word32BE rate)) <> opus
   pure $ send captured Audio f c mempty payload s
 
--- | An encoded frame in the codec 'videoCodec' picked.
+-- | Send an encoded frame in the codec that 'videoCodec' picked.
 sendVideo :: Ord f => MediaTime -> f -> Codec -> Bool -> ByteString -> Session f -> Either Refusal (Step f)
 sendVideo captured f codec key bytes s = do
   c <- sending Video f s
@@ -549,22 +560,27 @@ wantsKeyFrame :: Ord f => f -> Session f -> Bool
 wantsKeyFrame f s = maybe False (\c -> callVideoSent c < startKeyFrames || callKeyFrame c)
   (Map.lookup f (sessionCalls s))
 
--- | H.264 for friends that said they decode it, unless it didn't work, VP8
--- for everyone else.
+-- | Pick H.264 for friends that said they decode it, unless H.264 didn't work,
+-- and VP8 for everyone else.
 videoCodec :: Ord f => f -> Session f -> Codec
 videoCodec f s
   | Set.member H264 (sessionEncoders s)
   , Just c <- Map.lookup f (sessionCalls s)
   , callPeerH264 c
-  , not (Set.member H264 (callFailed c)) = H264
+  , not (Map.member H264 (callFailed c)) = H264
   | otherwise = VP8
 
--- | The encoder for the friend's call couldn't be made or didn't encode.
-encoderFailed :: Ord f => f -> Codec -> Session f -> Session f
-encoderFailed f codec s = s
-  { sessionCalls = Map.adjust (\c -> c { callFailed = Set.insert codec (callFailed c) }) f (sessionCalls s) }
+-- | Note that the encoder for the friend's call couldn't be made or didn't
+-- encode.
+encoderFailed :: Ord f => f -> Codec -> String -> Session f -> Session f
+encoderFailed f codec why s = s
+  { sessionCalls = Map.adjust (\c -> c { callFailed = Map.insert codec why (callFailed c) }) f (sessionCalls s) }
 
--- | Nothing when not in a call.
+failedEncoders :: Ord f => f -> Session f -> [(Codec, String)]
+failedEncoders f = maybe [] (Map.toList . callFailed) . Map.lookup f . sessionCalls
+
+-- | Get the bit rates of the call with the friend. 'Nothing' when not in a
+-- call.
 bitRates :: Ord f => f -> Session f -> Maybe BitRates
 bitRates f s = callCurrent <$> Map.lookup f (sessionCalls s)
 

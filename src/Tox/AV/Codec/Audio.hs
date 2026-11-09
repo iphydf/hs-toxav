@@ -33,8 +33,8 @@ import           Tox.AV.Codec.Types           (Close (..), Pcm, managed)
 data OpusEncoderStruct
 data OpusDecoderStruct
 
--- Encoding, decoding and opening a codec take long, so those calls are safe:
--- an unsafe one holds up every other Haskell thread until it returns.
+-- opus_encode and opus_decode take long, so they are safe calls: an unsafe
+-- one holds up every other Haskell thread until it returns.
 foreign import ccall unsafe "hstoxav_opus_encoder_new"
   c_opus_encoder_new :: Int32 -> CInt -> Int32 -> IO (Ptr OpusEncoderStruct)
 foreign import ccall unsafe "hstoxav_opus_encoder_set_bit_rate"
@@ -63,8 +63,8 @@ data AudioEncoder = AudioEncoder
   , audioEncoderPtr      :: ForeignPtr OpusEncoderStruct
   }
 
--- | Bit rate in bits per second. Opus takes only some sampling rates, and 1
--- or 2 channels.
+-- | Make an audio encoder with a bit rate in bits per second. Opus takes only
+-- some sampling rates, and 1 or 2 channels.
 audioEncoder :: Int -> Int -> Int -> IO (Maybe AudioEncoder)
 audioEncoder rate channels bitRate =
   fmap (AudioEncoder channels) <$>
@@ -77,7 +77,7 @@ setAudioBitRate enc bitRate = withForeignPtr (audioEncoderPtr enc) $ \ptr ->
 maxOpusPacket :: Int
 maxOpusPacket = 4000
 
--- | One frame of a duration Opus takes: 2.5 to 60 ms.
+-- | Encode one frame of a duration Opus takes: 2.5 to 60 ms.
 encodeAudio :: AudioEncoder -> Pcm -> IO (Maybe ByteString)
 encodeAudio enc pcm = withForeignPtr (audioEncoderPtr enc) $ \ptr ->
   V.unsafeWith pcm $ \samples -> allocaBytes maxOpusPacket $ \out -> do
@@ -103,7 +103,7 @@ packetChannels packet
       n <- c_opus_packet_get_nb_channels (castPtr ptr)
       pure $ if n > 0 then Just (fromIntegral n) else Nothing
 
--- | Samples per channel in the longest Opus frame, 120 ms.
+-- | Get the samples per channel in the longest Opus frame, 120 ms.
 maxFrame :: AudioDecoder -> Int
 maxFrame dec = audioDecoderRate dec * 120 `div` 1000
 
@@ -111,11 +111,11 @@ decodeAudio :: AudioDecoder -> ByteString -> IO (Maybe Pcm)
 decodeAudio dec packet = BS.unsafeUseAsCStringLen packet $ \(bytes, len) ->
   decodeInto dec (castPtr bytes) (fromIntegral len) (maxFrame dec) False
 
--- | A frame of this many samples per channel in place of a lost one.
+-- | Make up a frame of this many samples per channel in place of a lost one.
 concealAudio :: AudioDecoder -> Int -> IO (Maybe Pcm)
 concealAudio dec samples = decodeInto dec nullPtr 0 (min samples (maxFrame dec)) False
 
--- | Lost frame of this many samples per channel, rebuilt from the next packet
+-- | Rebuild a lost frame of this many samples per channel from the next packet
 -- (Opus in-band FEC).
 recoverAudio :: AudioDecoder -> ByteString -> Int -> IO (Maybe Pcm)
 recoverAudio dec packet samples = BS.unsafeUseAsCStringLen packet $ \(bytes, len) ->
