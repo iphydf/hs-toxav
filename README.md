@@ -14,6 +14,9 @@ encoding.
 `Tox.AV.Playout` decides when to play the audio and show the pictures that
 come, keeping them in step, also pure.
 
+Despite pure functions, this code should be efficient and work well on old
+mobile phones.
+
 ## In a browser
 
 `browser/` contains a page running a local call between two ToxAV instances to
