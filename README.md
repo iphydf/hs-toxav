@@ -15,6 +15,9 @@ Android 9 and newer, MediaCodec is used for H.264 encoding.
 `Tox.AV.Playout` is also pure and schedules incoming audio and video frames to
 keep them in sync.
 
+Despite pure functions, this code should be efficient and work well on old
+mobile phones.
+
 ## Browser demo
 
 The `browser/` directory contains a small page that runs a local call between
